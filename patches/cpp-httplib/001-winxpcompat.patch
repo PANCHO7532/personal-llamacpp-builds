@@ -1,22 +1,154 @@
-diff --git a/vendor/cpp-httplib/httplib.cpp b/vendor/cpp-httplib/httplib.cpp
-index 66c0b6ebd..09bea89fe 100644
---- a/vendor/cpp-httplib/httplib.cpp
-+++ b/vendor/cpp-httplib/httplib.cpp
-@@ -1461,6 +1461,7 @@ bool mmap::open(const char *path) {
+diff --git a/httplib.h b/httplib.h
+index 9d24c9e..a37e142 100644
+--- a/httplib.h
++++ b/httplib.h
+@@ -13,7 +13,7 @@
+ 
+ #ifdef _WIN32
+ #if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0A00
+-#error                                                                         \
++#warning                                                                         \
+     "cpp-httplib doesn't support Windows 8 or lower. Please use Windows 10 or later."
+ #endif
+ #endif
+@@ -371,6 +371,31 @@ using nfds_t = unsigned long;
+ using socket_t = SOCKET;
+ using socklen_t = int;
+ 
++#if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600
++#ifndef POLLIN
++#define POLLIN  0x0001
++#endif
++#ifndef POLLOUT
++#define POLLOUT 0x0004
++#endif
++#ifndef POLLERR
++#define POLLERR 0x0008
++#endif
++#ifndef POLLHUP
++#define POLLHUP 0x0010
++#endif
++#ifndef POLLNVAL
++#define POLLNVAL 0x0020
++#endif
++
++// struct pollfd is also missing on XP
++struct pollfd {
++  SOCKET fd;
++  short  events;
++  short  revents;
++};
++#endif
++
+ #else // not _WIN32
+ 
+ #include <arpa/inet.h>
+@@ -645,7 +670,11 @@ using socket_t = int;
+  * Declaration
+  */
+ namespace httplib {
+-
++#if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600
++// inet_pton and inet_ntop header defines
++int inet_pton(int af, const char *src, void *dst);
++const char *inet_ntop(int af, const void *src, char *dst, socklen_t size);
++#endif
+ namespace ws {
+ class WebSocket;
+ } // namespace ws
+@@ -5295,6 +5324,56 @@ bool write_websocket_frame(Stream &strm, ws::Opcode opcode, const char *data,
+  * Implementation that will be part of the .cc file if split into .h + .cc.
+  */
+ 
++#if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600
++// From https://stackoverflow.com/a/20817001
++int inet_pton(int af, const char *src, void *dst)
++{
++  struct sockaddr_storage ss;
++  int size = sizeof(ss);
++  char src_copy[INET6_ADDRSTRLEN+1];
++
++  ZeroMemory(&ss, sizeof(ss));
++  /* stupid non-const API */
++  strncpy (src_copy, src, INET6_ADDRSTRLEN+1);
++  src_copy[INET6_ADDRSTRLEN] = 0;
++
++  if (WSAStringToAddress(src_copy, af, NULL, (struct sockaddr *)&ss, &size) == 0) {
++    switch(af) {
++      case AF_INET:
++    *(struct in_addr *)dst = ((struct sockaddr_in *)&ss)->sin_addr;
++    return 1;
++      case AF_INET6:
++    *(struct in6_addr *)dst = ((struct sockaddr_in6 *)&ss)->sin6_addr;
++    return 1;
++    }
++  }
++  return 0;
++}
++
++const char *inet_ntop(int af, const void *src, char *dst, socklen_t size)
++{
++  struct sockaddr_storage ss;
++  unsigned long s = size;
++
++  ZeroMemory(&ss, sizeof(ss));
++  ss.ss_family = af;
++
++  switch(af) {
++    case AF_INET:
++      ((struct sockaddr_in *)&ss)->sin_addr = *(struct in_addr *)src;
++      break;
++    case AF_INET6:
++      ((struct sockaddr_in6 *)&ss)->sin6_addr = *(struct in6_addr *)src;
++      break;
++    default:
++      return NULL;
++  }
++  /* cannot direclty use &size because of strict aliasing rules */
++  return (WSAAddressToString((struct sockaddr *)&ss, sizeof(ss), NULL, dst, &s) == 0)?
++          dst : NULL;
++}
++#endif
++
+ namespace stream {
+ 
+ // stream::Result implementations
+@@ -6471,7 +6550,7 @@ inline bool is_valid_path(const std::string &path) {
+ }
+ 
+ inline bool canonicalize_path(const char *path, std::string &resolved) {
+-#if defined(_WIN32)
++#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0602
+   // Resolve junctions and symlinks, as realpath() does
+   auto wpath = u8string_to_wstring(path);
+   if (wpath.empty()) { return false; }
+@@ -6501,6 +6580,10 @@ inline bool canonicalize_path(const char *path, std::string &resolved) {
+   resolved.assign(static_cast<size_t>(n), '\0');
+   ::WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), static_cast<int>(len),
+                         &resolved[0], n, nullptr, nullptr);
++#elif defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0602
++  char buf[_MAX_PATH];
++  if (_fullpath(buf, path, _MAX_PATH) == nullptr) { return false; }
++  resolved = buf;
+ #elif defined(PATH_MAX)
+   char buf[PATH_MAX];
+   if (realpath(path, buf) == nullptr) { return false; }
+@@ -7050,7 +7133,7 @@ inline mmap::~mmap() { close(); }
+ inline bool mmap::open(const char *path) {
    close();
  
- #if defined(_WIN32)
+-#if defined(_WIN32)
 +#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0602
    auto wpath = u8string_to_wstring(path);
    if (wpath.empty()) { return false; }
  
-@@ -1503,6 +1504,20 @@ bool mmap::open(const char *path) {
+@@ -7089,6 +7172,19 @@ inline bool mmap::open(const char *path) {
      close();
      return false;
    }
-+#else
++#elif defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0602
 +  hFile_ = ::CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
-+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 +  if (hFile_ == INVALID_HANDLE_VALUE) { return false; }
 +  size_ = ::GetFileSize(hFile_, NULL);
 +
@@ -27,17 +159,17 @@ index 66c0b6ebd..09bea89fe 100644
 +    return false;
 +  }
 +  addr_ = ::MapViewOfFile(hMapping_, FILE_MAP_READ, 0, 0, 0);
-+#endif
  #else
-   fd_ = ::open(path, O_RDONLY);
-   if (fd_ == -1) { return false; }
-@@ -1616,7 +1631,51 @@ ssize_t send_socket(socket_t sock, const void *ptr, size_t size,
+   // O_NONBLOCK so that opening a FIFO does not wait for a writer.
+   fd_ = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+@@ -7204,8 +7300,50 @@ inline ssize_t send_socket(socket_t sock, const void *ptr, size_t size,
+ }
  
- int poll_wrapper(struct pollfd *fds, nfds_t nfds, int timeout) {
- #ifdef _WIN32
+ inline int poll_wrapper(struct pollfd *fds, nfds_t nfds, int timeout) {
+-#ifdef _WIN32
 +#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0600
    return ::WSAPoll(fds, nfds, timeout);
-+#else
++#elif defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600
 +  if (nfds == 0) {
 +    if (timeout > 0) ::Sleep(timeout);
 +    return 0;
@@ -79,49 +211,6 @@ index 66c0b6ebd..09bea89fe 100644
 +    if (fds[i].revents) count++;
 +  }
 +  return count;
-+#endif
  #else
    return ::poll(fds, nfds, timeout);
  #endif
-diff --git a/vendor/cpp-httplib/httplib.h b/vendor/cpp-httplib/httplib.h
-index 7e530961b..62a781e7d 100644
---- a/vendor/cpp-httplib/httplib.h
-+++ b/vendor/cpp-httplib/httplib.h
-@@ -13,7 +13,7 @@
- 
- #ifdef _WIN32
- #if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0A00
--#error                                                                         \
-+#warning                                                                         \
-     "cpp-httplib doesn't support Windows 8 or lower. Please use Windows 10 or later."
- #endif
- #endif
-@@ -266,7 +266,27 @@ using ssize_t = __int64;
- using nfds_t = unsigned long;
- using socket_t = SOCKET;
- using socklen_t = int;
--
-+#if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600
-+#ifndef POLLIN
-+#define POLLIN  0x0001
-+#endif
-+#ifndef POLLOUT
-+#define POLLOUT 0x0004
-+#endif
-+#ifndef POLLERR
-+#define POLLERR 0x0008
-+#endif
-+#ifndef POLLHUP
-+#define POLLHUP 0x0010
-+#endif
-+// struct pollfd is also missing on XP
-+struct pollfd {
-+  SOCKET fd;
-+  short  events;
-+  short  revents;
-+};
-+#else
-+#endif
- #else // not _WIN32
- 
- #include <arpa/inet.h>
