@@ -1,0 +1,26 @@
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 6ccf52007..f8998a11e 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -1352,12 +1352,21 @@ static bool ipv4_is_public(const unsigned char * b) {
+ 
+ bool server_addr_is_public(const std::string & addr) {
+     unsigned char b[16];
++    #if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600
++    if (httplib::inet_pton(AF_INET, addr.c_str(), b) == 1) {
++        return ipv4_is_public(b);
++    }
++    if (httplib::inet_pton(AF_INET6, addr.c_str(), b) != 1) {
++        return false; // e.g. scoped address "fe80::1%eth0"
++    }
++    #else
+     if (inet_pton(AF_INET, addr.c_str(), b) == 1) {
+         return ipv4_is_public(b);
+     }
+     if (inet_pton(AF_INET6, addr.c_str(), b) != 1) {
+         return false; // e.g. scoped address "fe80::1%eth0"
+     }
++    #endif
+     static const unsigned char v4_mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+     static const unsigned char nat64[12]     = {0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0};
+     static const unsigned char zero[12]      = {};
