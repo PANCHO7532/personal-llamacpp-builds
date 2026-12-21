@@ -1,0 +1,266 @@
+diff --git a/tools/server/server-tools.cpp b/tools/server/server-tools.cpp
+index 22d91b269..8107e477e 100644
+--- a/tools/server/server-tools.cpp
++++ b/tools/server/server-tools.cpp
+@@ -270,6 +270,18 @@ struct subprocess_handle {
+     }
+ };
+ 
++static struct subprocess_critical_section {
++    CRITICAL_SECTION cs;
++    subprocess_critical_section() { InitializeCriticalSection(&cs); }
++} subprocess_spawn_cs;
++
++struct subprocess_spawn_lock {
++    subprocess_spawn_lock()  { EnterCriticalSection(&subprocess_spawn_cs.cs); }
++    ~subprocess_spawn_lock() { LeaveCriticalSection(&subprocess_spawn_cs.cs); }
++};
++
++static constexpr DWORD SERVER_TOOL_SUBPROCESS_IDLE_MS = 10;
++
+ static std::wstring subprocess_wide(const std::string & s) {
+     const int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int) s.size(), nullptr, 0);
+     std::wstring w(len, L'\0');
+@@ -364,124 +376,148 @@ static subprocess_job_result run_job(
+         const std::function<bool(const char *, size_t)> & sink,
+         const std::function<bool()> & should_stop) {
+     subprocess_job_result res;
+-
+-    // only the child ends are inheritable, and only by this child (handle list below)
+-    SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
+-    HANDLE in_r = nullptr, in_w = nullptr, out_r = nullptr, out_w = nullptr;
+-    if (!CreatePipe(&in_r, &in_w, &sa, 0)) {
+-        return res;
+-    }
+-    subprocess_handle in_child(in_r), in_parent(in_w);
+-    if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
+-        return res;
+-    }
+-    subprocess_handle out_parent(out_r), out_child(out_w);
+-    subprocess_handle err_child(combine_stderr ? nullptr :
+-        CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr));
+-    SetHandleInformation(in_parent.h,  HANDLE_FLAG_INHERIT, 0);
+-    SetHandleInformation(out_parent.h, HANDLE_FLAG_INHERIT, 0);
+-    HANDLE err = combine_stderr ? out_child.h : err_child.h;
+-    if (!err) {
+-        return res;
+-    }
+-
++ 
+     subprocess_handle job(CreateJobObjectW(nullptr, nullptr));
+     if (!job.h) {
+         return res;
+     }
+     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+-    SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+-
+-    HANDLE inherited[3] = { in_child.h, out_child.h, err };
+-    const DWORD n_inherited = combine_stderr ? 2 : 3;
+-    SIZE_T attrs_size = 0;
+-    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrs_size);
+-    std::vector<char> attrs_buf(attrs_size);
+-    auto attrs = (LPPROC_THREAD_ATTRIBUTE_LIST) attrs_buf.data();
+-    if (!InitializeProcThreadAttributeList(attrs, 1, 0, &attrs_size)) {
++    if (!SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+         return res;
+     }
+-    UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, n_inherited * sizeof(HANDLE), nullptr, nullptr);
+-
+-    STARTUPINFOEXW si = {};
+-    si.StartupInfo.cb         = sizeof(si);
+-    si.StartupInfo.dwFlags    = STARTF_USESTDHANDLES;
+-    si.StartupInfo.hStdInput  = in_child.h;
+-    si.StartupInfo.hStdOutput = out_child.h;
+-    si.StartupInfo.hStdError  = err;
+-    si.lpAttributeList        = attrs;
+-
+-    // suspended until it belongs to the job, so nothing it starts escapes the job
++ 
+     std::wstring command = subprocess_command_line(args);
+     const std::wstring directory = subprocess_wide(cwd);
+-    PROCESS_INFORMATION pi = {};
+-    const BOOL spawned = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
+-                                        CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+-                                        cwd.empty() ? nullptr : directory.c_str(), &si.StartupInfo, &pi);
+-    DeleteProcThreadAttributeList(attrs);
+-    in_child.reset();
+-    out_child.reset();
+-    err_child.reset();
+-    if (!spawned) {
+-        return res;
+-    }
+-    subprocess_handle process(pi.hProcess), thread(pi.hThread);
++ 
++    subprocess_handle in_parent, out_parent, process, thread;
++    {
++        subprocess_spawn_lock lock;
++ 
++        // every handle starts non-inheritable
++        HANDLE in_r = nullptr, in_w = nullptr, out_r = nullptr, out_w = nullptr;
++        if (!CreatePipe(&in_r, &in_w, nullptr, 65536)) {
++            return res;
++        }
++        subprocess_handle in_child(in_r);
++        in_parent.h = in_w;
++        if (!CreatePipe(&out_r, &out_w, nullptr, 65536)) {
++            return res;
++        }
++        subprocess_handle out_child(out_w);
++        out_parent.h = out_r;
++ 
++        subprocess_handle err_child(combine_stderr ? nullptr :
++            CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
++        HANDLE err = combine_stderr ? out_child.h : err_child.h;
++        if (!err) {
++            return res;
++        }
++ 
++        // writes to stdin must never block the loop below
++        DWORD mode = PIPE_NOWAIT;
++        if (!SetNamedPipeHandleState(in_parent.h, &mode, nullptr, nullptr)) {
++            return res;
++        }
++ 
++        if (!SetHandleInformation(in_child.h,  HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) ||
++            !SetHandleInformation(out_child.h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) ||
++            !SetHandleInformation(err,         HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
++            return res;
++        }
++ 
++        STARTUPINFOW si = {};
++        si.cb         = sizeof(si);
++        si.dwFlags    = STARTF_USESTDHANDLES;
++        si.hStdInput  = in_child.h;
++        si.hStdOutput = out_child.h;
++        si.hStdError  = err;
++ 
++        // suspended until it belongs to the job, so nothing it starts escapes the job
++        PROCESS_INFORMATION pi = {};
++        if (!CreateProcessW(nullptr, &command[0], nullptr, nullptr, TRUE,
++                            CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr,
++                            cwd.empty() ? nullptr : directory.c_str(), &si, &pi)) {
++            return res;
++        }
++        process.h = pi.hProcess;
++        thread.h  = pi.hThread;
++    } // child ends close here, before the lock is released
++ 
++    // XP has no nested jobs: this fails if the server itself already runs inside a job
+     if (!AssignProcessToJobObject(job.h, process.h)) {
+         TerminateProcess(process.h, 1);
+         return res;
+     }
+     ResumeThread(thread.h);
+-
+-    subprocess_reader reader;
+-    reader.pipe = out_parent.h;
+-    subprocess_handle reading(CreateThread(nullptr, 0, subprocess_reader::run, &reader, 0, nullptr));
+-
+-    subprocess_writer writer = { in_parent.h, stdin_data };
+-    subprocess_handle writing;
+-    if (stdin_data != nullptr && !stdin_data->empty()) {
+-        // the writer closes the pipe once done
+-        in_parent.h = nullptr;
+-        writing.h = CreateThread(nullptr, 0, subprocess_writer::run, &writer, 0, nullptr);
+-        if (!writing.h) {
+-            CloseHandle(writer.pipe);
+-        }
+-    } else {
++    res.spawned = true;
++ 
++    size_t written = 0;
++    if (stdin_data == nullptr || stdin_data->empty()) {
+         in_parent.reset();
+     }
+-
+-    res.spawned = true;
++ 
++    using clock = std::chrono::steady_clock;
++    const auto deadline = clock::now() + std::chrono::seconds(timeout_secs);
++    auto drain_end = clock::time_point::max();
+     bool stopped = false;
+-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_secs);
+-    while (WaitForSingleObject(process.h, SERVER_TOOL_SUBPROCESS_POLL_MS) == WAIT_TIMEOUT) {
+-        const std::string chunk = reader.take();
+-        if (!chunk.empty() && !sink(chunk.data(), chunk.size())) {
+-            stopped = true;
++    bool killed  = false;
++    char buf[4096];
++ 
++    for (;;) {
++        bool progress = false;
++ 
++        if (in_parent.h) {
++            const DWORD want = (DWORD) std::min<size_t>(stdin_data->size() - written, sizeof(buf));
++            DWORD put = 0;
++            const BOOL ok = WriteFile(in_parent.h, stdin_data->data() + written, want, &put, nullptr);
++            written  += put;
++            progress  = put > 0;
++            if (!ok || written == stdin_data->size()) {
++                in_parent.reset();
++            }
++        }
++ 
++        // only read what is already there, so ReadFile never blocks
++        if (out_parent.h) {
++            DWORD avail = 0;
++            if (!PeekNamedPipe(out_parent.h, nullptr, 0, nullptr, &avail, nullptr)) {
++                out_parent.reset(); // every writer closed its end
++            } else if (avail > 0) {
++                DWORD got = 0;
++                if (ReadFile(out_parent.h, buf, std::min<DWORD>(avail, sizeof(buf)), &got, nullptr) && got > 0) {
++                    progress = true;
++                    if (!sink(buf, got)) {
++                        stopped = true;
++                    }
++                } else {
++                    out_parent.reset();
++                }
++            }
+         }
+-        if (timeout_secs > 0 && std::chrono::steady_clock::now() >= deadline) {
+-            res.timed_out = true;
+-            break;
++ 
++        const bool exited = WaitForSingleObject(process.h, 0) == WAIT_OBJECT_0;
++        const auto now = clock::now();
++        if (!killed) {
++            if (!exited && timeout_secs > 0 && now >= deadline) {
++                res.timed_out = true;
++            }
++            // the command exits or is ended: what it left running dies with it
++            if (exited || res.timed_out || stopped || (should_stop && should_stop())) {
++                killed = true;
++                TerminateJobObject(job.h, 1);
++                drain_end = now + std::chrono::milliseconds(SERVER_TOOL_SUBPROCESS_DRAIN_MS);
++            }
+         }
+-        if (stopped || (should_stop && should_stop())) {
++        if ((exited && !out_parent.h) || now >= drain_end) {
+             break;
+         }
++        if (!progress) {
++            Sleep(SERVER_TOOL_SUBPROCESS_IDLE_MS);
++        }
+     }
+-
+-    TerminateJobObject(job.h, 1);
++ 
+     WaitForSingleObject(process.h, INFINITE);
+-    if (WaitForSingleObject(reading.h, SERVER_TOOL_SUBPROCESS_DRAIN_MS) == WAIT_TIMEOUT) {
+-        CancelSynchronousIo(reading.h);
+-        WaitForSingleObject(reading.h, INFINITE);
+-    }
+-    const std::string rest = reader.take();
+-    if (!rest.empty()) {
+-        sink(rest.data(), rest.size());
+-    }
+-    if (writing.h) {
+-        CancelSynchronousIo(writing.h);
+-        WaitForSingleObject(writing.h, INFINITE);
+-    }
+-
+     DWORD code = 1;
+     GetExitCodeProcess(process.h, &code);
+     res.exit_code = (int) code;
