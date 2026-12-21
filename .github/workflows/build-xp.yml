@@ -70,8 +70,11 @@ jobs:
         with:
           repository: "yhirose/cpp-httplib"
           path: "httplibsrc"
-          ref: "v0.43.2"
+          ref: "v0.72.0"
           fetch-depth: 1
+
+      - name: "Patch httplib sources"
+        run: "cd httplibsrc && git apply ../patches/cpp-httplib/*.patch"
 
       - name: "Generate and replace httplib sources"
         run: |
@@ -82,9 +85,6 @@ jobs:
 
       - name: Replace subprocess.h with compatible code
         run: "cp subprocesshsrc/subprocess.h llamasrc/vendor/sheredom/subprocess.h"
-
-      - name: "Patch httplib sources"
-        run: "cd llamasrc && git apply ../patches/cpp-httplib/*.patch"
 
       - name: "Patch llama.cpp repo"
         run: "cd llamasrc && git apply ../patches/llamacpp/*.patch"
@@ -189,8 +189,11 @@ jobs:
         with:
           repository: "yhirose/cpp-httplib"
           path: "httplibsrc"
-          ref: "v0.43.2"
+          ref: "v0.72.0"
           fetch-depth: 1
+
+      - name: "Patch httplib sources"
+        run: "cd httplibsrc && git apply ../patches/cpp-httplib/*.patch"
 
       - name: "Generate and replace httplib sources"
         run: |
@@ -202,9 +205,6 @@ jobs:
       - name: Replace subprocess.h with compatible code
         run: "cp subprocesshsrc/subprocess.h llamasrc/vendor/sheredom/subprocess.h"
 
-      - name: "Patch httplib sources"
-        run: "cd llamasrc && git apply ../patches/cpp-httplib/*.patch"
-      
       - name: "Patch llama.cpp repo"
         run: "cd llamasrc && git apply ../patches/llamacpp/*.patch"
 
@@ -296,8 +296,11 @@ jobs:
         with:
           repository: "yhirose/cpp-httplib"
           path: "httplibsrc"
-          ref: "v0.43.2"
+          ref: "v0.72.0"
           fetch-depth: 1
+
+      - name: "Patch httplib sources"
+        run: "cd httplibsrc && git apply ../patches/cpp-httplib/*.patch"
 
       - name: "Generate and replace httplib sources"
         run: |
@@ -309,9 +312,6 @@ jobs:
       - name: Replace subprocess.h with compatible code
         run: "cp subprocesshsrc/subprocess.h llamasrc/vendor/sheredom/subprocess.h"
 
-      - name: "Patch httplib sources"
-        run: "cd llamasrc && git apply ../patches/cpp-httplib/*.patch"
-      
       - name: "Patch llama.cpp repo"
         run: "cd llamasrc && git apply ../patches/llamacpp/*.patch"
 
